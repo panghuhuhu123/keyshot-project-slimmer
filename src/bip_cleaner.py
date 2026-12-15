@@ -5,6 +5,7 @@ import bisect
 import hashlib
 import mmap
 import os
+import shutil
 from pathlib import Path
 import re
 import contextlib
@@ -13,6 +14,7 @@ import tempfile
 import zipfile
 
 import zstandard as zstd
+import health
 
 HEADER = b'//---luxion:dal:024---\n'
 SCENE_LABEL = b'texture scaleI\x00'
@@ -66,6 +68,14 @@ class Plan:
     removed: int
     previews: int
     active: int
+    health: health.Health
+    deep_mode: bool = False
+    trimmed: int = 0
+    extreme: bool = False
+
+    @property
+    def mode_name(self):
+        return '极限' if self.extreme else '深度' if self.deep_mode else '普通'
 
     @property
     def before(self):
@@ -244,10 +254,41 @@ def build_replacement(data, start, end, removed, output, check):
         raise ValueError('重打包校验失败')
 
 
-def analyze_bip(source, workdir, progress, check):
+def expand_scene(disk, scene, raw, check, progress, scanner=None, compact=True):
+    compacted = False
+    total = 0
+    with memoryview(disk)[scene.start:scene.end] as view, raw.open('xb') as expanded:
+        with zstd.ZstdDecompressor(max_window_size=64*1024*1024).stream_reader(view) as reader:
+            while chunk := reader.read(CHUNK):
+                check()
+                total += len(chunk)
+                if total > MAX_EXPANDED:
+                    raise Unsupported('解压后的场景超过本工具的处理上限')
+                if total // (256*1024**2) != (total-len(chunk)) // (256*1024**2):
+                    progress(f'已展开 {total/1e9:.2f} GB')
+                if not compact and (total <= CHUNK or total // (256*1024**2) != (total-len(chunk)) // (256*1024**2)):
+                    if shutil.disk_usage(raw.parent).free < 512*1024**2:
+                        raise Unsupported('临时磁盘空间不足，请为展开场景和副本腾出空间。')
+                if scanner and scanner.feed(chunk) and compact:
+                    # Leave both ends and a separator for cross-block fields.
+                    expanded.write(chunk[:1024] + bytes(1024) + chunk[-1024:])
+                    compacted = True
+                else:
+                    expanded.write(chunk)
+        if not total:
+            raise Unsupported('工程场景为空')
+    return compacted
+
+
+def analyze_bip(source, workdir, progress, check, deep_mode=False, extreme=False):
+    deep_mode = deep_mode or extreme
     source = Path(source).resolve(strict=True)
     raw = None
     replacement = None
+    workdir = Path(workdir)
+    if any((workdir / name).exists() or (workdir / name).is_symlink()
+           for name in ('scene.tmp', 'deep.zst')):
+        raise ValueError('临时目录已占用，请更换空目录')
     try:
         with source.open('rb') as original:
             initial = fingerprint(os.fstat(original.fileno()))
@@ -258,30 +299,51 @@ def analyze_bip(source, workdir, progress, check):
                 scene = find_scene(disk)
                 check()
                 data, start, end = disk, scene.start, scene.end
+                compacted = False
                 if scene.compressed:
-                    progress('解压场景数据')
                     raw = Path(workdir) / 'scene.tmp'
-                    view = memoryview(disk)[start:end]
-                    try:
-                        with raw.open('xb') as expanded, zstd.ZstdDecompressor(max_window_size=64*1024*1024).stream_reader(view) as reader:
-                            total = 0
-                            while chunk := reader.read(CHUNK):
-                                check()
-                                total += len(chunk)
-                                if total > MAX_EXPANDED:
-                                    raise Unsupported('解压后的场景超过本工具的处理上限')
-                                expanded.write(chunk)
-                    finally:
-                        view.release()
+                    scanner = health.Scanner()
+                    compacted = expand_scene(disk, scene, raw, check, progress, scanner, compact=not deep_mode)
+                    report = scanner.result()
+                else:
+                    report = health.inspect_scene(data, start, end, CHUNK, check, progress)
+                if compacted:
+                    # The small index is for proving no preview work is necessary.
+                    # Reopen the exact original for *any* potential edit or ambiguity.
+                    progress('识别重复预览图')
+                    with raw.open('rb') as opened, mmap.mmap(opened.fileno(), 0, access=mmap.ACCESS_READ) as index:
+                        try:
+                            candidates, previews, active = select_duplicates(index, 0, len(index), check)
+                        except Unsupported:
+                            candidates = None
+                    if candidates == []:
+                        if fingerprint(source.stat()) != initial:
+                            raise ValueError('源文件已变化，请重新体检')
+                        return Plan(source, initial, scene, None, initial[2], 0, previews, active, report)
+                    progress('复核原始预览图引用')
+                    raw.unlink()
+                    expand_scene(disk, scene, raw, check, progress)
                 with contextlib.ExitStack() as stack:
                     if raw is not None:
                         opened = stack.enter_context(raw.open('rb'))
                         data = stack.enter_context(mmap.mmap(opened.fileno(), 0, access=mmap.ACCESS_READ))
                         start, end = 0, len(data)
-                    progress('识别重复预览图')
+                    progress('普通瘦身 · 核对工作室和重复预览图' if deep_mode else '识别重复预览图')
                     removed, previews, active = select_duplicates(data, start, end, check)
+                    trimmed = 0
                     after = initial[2]
-                    if removed:
+                    if deep_mode and report.repeated:
+                        from deep import filter_scene
+                        progress(f'普通筛选完成 · 预览图可清 {len(removed):,} 张')
+                        replacement = Path(workdir) / 'deep.zst'
+                        trimmed = filter_scene(disk, scene, data, start, end, report, replacement,
+                                               check, progress, cuts=removed, extreme=extreme)
+                        if trimmed or removed:
+                            after += replacement.stat().st_size + 18 + (0 if scene.compressed else 2) - (scene.end - scene.header_at)
+                        if not (trimmed or removed) or after >= initial[2]:
+                            replacement.unlink(missing_ok=True)
+                            replacement, after, trimmed = None, initial[2], 0
+                    elif removed:
                         if data[end-2:end] != b'A\x00':
                             raise Unsupported('解压场景结束标记与样本不符')
                         progress('计算瘦身后体积')
@@ -293,7 +355,11 @@ def analyze_bip(source, workdir, progress, check):
                             after -= 2  # The input suffix already contains the compressed section terminator.
                 if fingerprint(source.stat()) != initial:
                     raise ValueError('源文件已变化，请重新分析')
-                return Plan(source, initial, scene, replacement, after, len(removed), previews, active)
+                if deep_mode and after >= initial[2]:
+                    if replacement is not None:
+                        replacement.unlink(missing_ok=True)
+                    replacement, after, removed, trimmed = None, initial[2], [], 0
+                return Plan(source, initial, scene, replacement, after, len(removed), previews, active, report, deep_mode, trimmed, extreme)
     except BaseException:
         if replacement is not None:
             replacement.unlink(missing_ok=True)
@@ -366,11 +432,14 @@ def strip_zip64(extra):
     return bytes(kept) + extra[offset:]
 
 
-def analyze_ksp(source, workdir, progress, check):
+def analyze_ksp(source, workdir, progress, check, deep_mode=False, extreme=False):
+    deep_mode = deep_mode or extreme
     initial = fingerprint(source.stat())
     progress('读取 KSP 工程包')
     inner_path = Path(workdir) / 'package-scene.bip'
     packed = Path(workdir) / 'slim.ksp'
+    if any(p.exists() or p.is_symlink() for p in (inner_path, packed)):
+        raise ValueError('临时目录已占用，请更换空目录')
     try:
         with zipfile.ZipFile(source) as original:
             entries = original.infolist()
@@ -384,7 +453,7 @@ def analyze_ksp(source, workdir, progress, check):
                 copy_bytes(src, dst, scene.file_size, check)
                 if src.read(1):
                     raise ValueError('KSP 内的 BIP 长度校验失败。')
-            plan = analyze_bip(inner_path, workdir, progress, check)
+            plan = analyze_bip(inner_path, workdir, progress, check, deep_mode, extreme)
             try:
                 if plan.saved > 0:
                     progress('打包瘦身工程及原有资源')
@@ -419,8 +488,8 @@ def analyze_ksp(source, workdir, progress, check):
         after = packed.stat().st_size if packed.exists() else initial[2]
         if after >= initial[2]:
             packed.unlink(missing_ok=True)
-            return Plan(source, initial, None, None, initial[2], plan.removed, plan.previews, plan.active)
-        return Plan(source, initial, None, packed, after, plan.removed, plan.previews, plan.active)
+            return Plan(source, initial, None, None, initial[2], 0 if deep_mode else plan.removed, plan.previews, plan.active, plan.health, deep_mode, 0, extreme)
+        return Plan(source, initial, None, packed, after, plan.removed, plan.previews, plan.active, plan.health, deep_mode, plan.trimmed, extreme)
     except zipfile.BadZipFile as error:
         packed.unlink(missing_ok=True)
         raise Unsupported(f'KSP 工程包损坏或读取不完整 · {error}') from error
@@ -445,19 +514,20 @@ class PackageStream:
         self.file.flush()
 
 
-def analyze(source, workdir, progress=lambda text: None, check=lambda: None):
+def analyze(source, workdir, progress=lambda text: None, check=lambda: None, deep_mode=False, extreme=False):
+    deep_mode = deep_mode or extreme
     source = Path(source).resolve(strict=True)
     suffix = source.suffix.lower()
     if suffix == '.ksp':
-        return analyze_ksp(source, workdir, progress, check)
+        return analyze_ksp(source, workdir, progress, check, deep_mode, extreme)
     if suffix == '.bip':
-        return analyze_bip(source, workdir, progress, check)
+        return analyze_bip(source, workdir, progress, check, deep_mode, extreme)
     raise Unsupported('请选择 .bip 或 .ksp 文件。')
 
 
 def generate(plan, output_dir=None, check=lambda: None):
     if plan.replacement is None or plan.saved <= 0:
-        raise ValueError('未发现可缩小体积的重复预览图')
+        raise ValueError('未发现可缩小体积的候选记录' if plan.deep_mode else '未发现可缩小体积的重复预览图')
     folder = Path(output_dir) if output_dir else plan.source.parent
     folder = folder.resolve(strict=True)
     tmp_path = None
@@ -479,7 +549,8 @@ def generate(plan, output_dir=None, check=lambda: None):
         index = 1
         while True:
             suffix = '' if index == 1 else f' ({index})'
-            target = folder / f'{plan.source.stem}_瘦身{suffix}{plan.source.suffix.lower()}'
+            label = plan.mode_name + '瘦身_实验' if plan.deep_mode else '瘦身'
+            target = folder / f'{plan.source.stem}_{label}{suffix}{plan.source.suffix.lower()}'
             try:
                 if os.name == 'nt':
                     os.rename(tmp_path, target)  # Windows rename fails if the destination exists.

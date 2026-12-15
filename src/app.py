@@ -12,8 +12,9 @@ from tkinter import filedialog, font, messagebox, ttk
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
 import bip_cleaner as cleaner
+import health
 
-VERSION = '1.10'
+VERSION = '1.15'
 ASSETS = Path(__file__).resolve().parent / 'assets'
 BG = '#f5f7fa'
 PAPER = '#ffffff'
@@ -50,6 +51,43 @@ def format_size(size):
             return f'{size:,.1f} {unit}'
 
 
+def precise(n):
+    return f'{n/1e9:.2f} GB' if n>=1e9 else format_size(n)
+
+
+def group_strings(params,n,total):
+    return (f'{n:,}', f'{n/total:.2%}' if n/total >= .0001 else '<0.01%',
+            *(f'{x:.6g}' for x in health.values(params)))
+
+
+def write_report(f,rows):
+    print(f'KeyShot 工程体检  v{VERSION}  ·  {datetime.now():%Y-%m-%d %H:%M}',file=f)
+    print('展开体积按十进制显示。重复条数指每组扣除首条，不能据此推算可删除量或渲染内存。',file=f)
+    print('预警参考值为镶嵌数据 1 GB，或达到 100 MB 且占比至少 90%。仅供排查。',file=f)
+    for row in rows:
+        print('\n'+'─'*63, row.path, row.status, row.reason, sep='\n',file=f)
+        p=row.plan
+        if not p:
+            print('没有体检结果',file=f)
+            continue
+        h=p.health
+        print(f'{h.summary}    磁盘大小 {p.before:,} B    场景展开 {h.expanded:,} B',file=f)
+        if p.deep_mode:
+            print(f'{p.mode_name}瘦身（实验）    预览图 {p.previews:,} 张    普通清理 {p.removed:,} 张    保留 {p.previews-p.removed:,} 张',file=f)
+            print(f'镶嵌记录    筛除 {p.trimmed:,} 条    保留 {h.count-p.trimmed:,} 条    可释放 {max(0,p.saved):,} B',file=f)
+            print('以下为原文件的镶嵌统计。请复开实验副本并对照试渲。',file=f)
+        else:
+            print(f'预览图 {p.previews:,} 张    可清理 {p.removed:,} 张    可释放 {max(0,p.saved):,} B',file=f)
+        if row.output:
+            print('输出',row.output,file=f)
+        print(f'镶嵌记录 {h.count:,} 条    参数组合 {len(h.groups):,} 种    同参数重复 {h.repeated:,} 条',file=f)
+        print(f'镶嵌数据 {h.size:,} B    占比 {h.ratio:.2%}    未识别标记 {h.unknown:,}',file=f)
+        if h.groups:
+            print('出现次数','记录占比',*health.LABELS,sep='\t',file=f)
+            for params,n in h.groups:
+                print(*group_strings(params,n,h.count),sep='\t',file=f)
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -70,7 +108,7 @@ class App:
             root.iconbitmap(default=str(ASSETS / 'logo.ico'))
         else:
             root.iconphoto(True, self.logo)
-        root.geometry('1120x750')
+        root.geometry('1160x750')
         root.minsize(920, 650)
         root.configure(bg=BG)
         root.protocol('WM_DELETE_WINDOW', self.close)
@@ -143,7 +181,7 @@ class App:
         titles = tk.Frame(header, bg=PAPER)
         titles.pack(side='left')
         self.label(titles, 'KeyShot 工程瘦身', bg=PAPER, size=18, bold=True).pack(anchor='w')
-        self.label(titles, '批量清理重复工作室预览', bg=PAPER, fg=MUTED, size=9).pack(anchor='w')
+        self.label(titles, '深度和极限均包含普通清理  ·  选中工程，在「模型体检」中按零件减面', bg=PAPER, fg=MUTED, size=9).pack(anchor='w')
         self.label(header, f'适用 KeyShot Studio 2025.1 样本格式  ·  v{VERSION}',
                    bg=PAPER, fg=MUTED, size=9).pack(side='right')
         tk.Frame(self.root, bg=EDGE, height=1).pack(fill='x')
@@ -161,7 +199,7 @@ class App:
         self.footer.grid(row=2, column=0, sticky='ew')
         self.build_footer(self.footer)
         body.bind('<Configure>', lambda _event: self.resize_log())
-        self.log('拖入工程后可先分析文件，也可直接生成副本。双击文件行可定位文件或查看完整异常原因。')
+        self.log('深度与极限都先清理重复预览图，再筛选镶嵌记录。每个工程只输出一份副本。双击已生成的文件行可定位副本。')
 
     def build_listing(self, listing):
         toolbar = tk.Frame(listing, bg=PAPER, padx=14, pady=10)
@@ -179,6 +217,22 @@ class App:
         remove = self.button(toolbar, '移除所选', self.remove)
         remove.pack(side='right', padx=(0, 6))
         self.queue_actions = (clear, remove)
+        self.report_button = self.button(toolbar,'导出报告',self.export_reports)
+        self.report_button.pack(side='right',padx=(0,6))
+        self.health_button = self.button(toolbar,'体检详情',self.show_health)
+        self.health_button.pack(side='right',padx=(0,6))
+        import model_panel
+        self.model_button=self.button(toolbar,'模型体检',lambda:model_panel.show(self),style='Analyze.TButton')
+        self.model_button.configure(width=0,padding=(10,6))
+        self.model_button.pack(side='right',padx=(0,6))
+        def fit_toolbar(event):
+            # Preserve the 1.10 spacing at normal widths, shrink only the
+            # excess padding when the user narrows the window.
+            width = 0 if event.width < 1100 else -10
+            for button in (clear, remove, self.report_button, self.health_button):
+                if str(button.cget('width')) != str(width):
+                    button.configure(width=width)
+        toolbar.bind('<Configure>', fit_toolbar)
         tk.Frame(listing, bg=EDGE, height=1).grid(row=1, column=0, sticky='ew')
 
         self.queue_area = tk.Frame(listing, bg=PAPER)
@@ -195,12 +249,12 @@ class App:
                 ('saved', '可释放空间', 108, 108, 'e'),
                 ('after', '瘦身后大小', 108, 108, 'e'),
                 ('status', '状态', 136, 136, 'w'),
-                ('reason', '异常原因', 228, 135, 'w')):
+                ('reason', '原文件提示', 228, 148, 'w')):
             minimum = max(minimum, self.queue_heading_font.measure(title) + 2 * QUEUE_INSET)
             if anchor == 'e':
                 minimum = max(minimum, self.queue_font.measure('999.9 GB') + 2 * QUEUE_INSET)
             elif key == 'status':
-                minimum = max(minimum, self.queue_font.measure('副本已生成') + 2 * QUEUE_INSET)
+                minimum = max(minimum, self.queue_font.measure('未生成深度副本') + 2 * QUEUE_INSET)
             self.tree.heading(key, text=title, anchor=anchor)
             self.tree.column(key, width=max(preferred, minimum), minwidth=minimum, anchor=anchor,
                              stretch=key in ('name', 'reason'))
@@ -217,6 +271,8 @@ class App:
         for event in ('<Configure>', '<B1-Motion>', '<ButtonRelease-1>'):
             self.tree.bind(event, self.schedule_queue_layout, add=True)
         self.tree.tag_configure('error', background='#fff5f3')
+        self.tree.tag_configure('high', background='#fff3f1', foreground='#a82c27')
+        self.tree.tag_configure('watch', background='#fff9ed', foreground='#8c530b')
         self.tree.tag_configure('even', background=PAPER)
         self.tree.tag_configure('odd', background='#f8fafc')
         self.tree.bind('<Double-1>', self.show_file)
@@ -289,16 +345,22 @@ class App:
                     (5, 5, 11, 6), (5, 8, 11, 9), (5, 11, 9, 12)):
             self.log_icon.put('#164788', to=box)
         self.log_button = self.button(actions, '查看处理日志', self.toggle_log, disable=False, style='Log.TButton')
-        self.log_button.configure(image=self.log_icon, compound='left')
+        self.log_button.configure(image=self.log_icon, compound='left', width=0, padding=(9,10))
         self.log_button.grid(row=0, column=0, sticky='ns')
         status = self.label(actions, bg=PAPER, fg=MUTED, size=9, width=1, textvariable=self.status)
         status.grid(row=0, column=1, sticky='ew', padx=(12, 8))
         self.cancel_button = self.button(actions, '取消处理', self.stop, disable=False, style='Quiet.TButton')
         self.cancel_button.grid(row=0, column=2, padx=(0, 8))
-        self.analyze_button = self.button(actions, '分析文件', lambda: self.start(False), style='Analyze.TButton')
+        self.analyze_button = self.button(actions, '工程体检', lambda: self.start(False), style='Analyze.TButton')
         self.analyze_button.grid(row=0, column=3, sticky='ns', padx=(0, 10))
-        self.make_button = self.button(actions, '生成瘦身副本', lambda: self.start(True), primary=True)
-        self.make_button.grid(row=0, column=4, sticky='ns')
+        self.make_button = self.button(actions, '普通瘦身', lambda: self.start(True), primary=True)
+        self.make_button.grid(row=0, column=4, sticky='ns', padx=(0,10))
+        self.deep_button = self.button(actions, '深度瘦身（实验）', self.start_deep, style='Log.TButton')
+        self.deep_button.grid(row=0, column=5, sticky='ns', padx=(0,10))
+        self.extreme_button = self.button(actions, '极限瘦身（实验）', lambda: self.start_deep(True), style='Log.TButton')
+        self.extreme_button.grid(row=0, column=6, sticky='ns')
+        for b in (self.deep_button,self.extreme_button,self.make_button,self.analyze_button,self.cancel_button):
+            b.configure(width=0, padding=(10,10))
         self.cancel_button.state(['disabled'])
         self.progress = ttk.Progressbar(workspace, mode='determinate')
         self.progress.pack(fill='x')
@@ -390,6 +452,11 @@ class App:
         clear.state(['!disabled'] if self.rows and not self.busy else ['disabled'])
         remove.state(['!disabled'] if self.tree.selection() and not self.busy else ['disabled'])
 
+        row = self.selected_row()
+        self.model_button.state(['!disabled'] if row and not self.busy else ['disabled'])
+        self.health_button.state(['!disabled'] if row and row.plan and not self.busy else ['disabled'])
+        self.report_button.state(['!disabled'] if not self.busy and any(r.plan for r in self.rows.values()) else ['disabled'])
+
     def show_destination(self):
         displayed = self.output.get() or '与每个源文件同目录（默认）'
         self.dest_entry.configure(state='normal')
@@ -415,7 +482,7 @@ class App:
         self.stats[2].set(format_size(sum(max(0, row.plan.saved) for row in analyzed)) if analyzed else '待分析')
         self.stats[3].set(format_size(sum(min(row.size, row.plan.after) for row in analyzed)) if analyzed else '待分析')
         if not self.busy:
-            for button in (self.analyze_button, self.make_button):
+            for button in (self.analyze_button, self.make_button, self.deep_button, self.extreme_button):
                 button.state(['!disabled'] if self.rows else ['disabled'])
 
     def update_queue_scroll(self, first, last):
@@ -483,9 +550,13 @@ class App:
         return value[:low].rstrip() + '…'
 
     def queue_text(self, row):
+        hint = '—'
+        if row.plan:
+            h = row.plan.health
+            hint = f'{h.summary} · {h.ratio:.2%}' if h.count else h.summary
         return {
             column: self.fit_queue_text(value, self.queue_text_widths[column])
-            for column, value in zip(QUEUE_TEXT_COLUMNS, (row.path.name, row.status, row.reason or '—'))
+            for column, value in zip(QUEUE_TEXT_COLUMNS, (row.path.name, row.status, row.reason or hint))
         }
 
     def refresh_row(self, key):
@@ -497,7 +568,9 @@ class App:
                   text['status'], text['reason'])
         if self.tree.exists(key):
             stripe = self.tree.item(key, 'tags')[-1]
-            tags = ('error', stripe) if row.reason else (stripe,)
+            priority = ('', 'watch', 'high')[row.plan.health.severity] if row.plan else ''
+            priority = 'error' if row.reason else priority
+            tags = (priority, stripe) if priority else (stripe,)
             self.tree.item(key, values=values, tags=tags)
         else:
             stripe = 'odd' if len(self.tree.get_children()) % 2 else 'even'
@@ -557,6 +630,113 @@ class App:
             self.output.set(folder)
             self.log('已切换输出目录。若工程使用相对路径贴图，请复开副本核对资源。')
 
+    def selected_row(self):
+        keys = self.tree.selection()
+        if len(keys) == 1:
+            return self.rows.get(keys[0])
+        if not keys and len(self.rows) == 1:
+            return next(iter(self.rows.values()))
+
+    def show_health(self, row=None):
+        row = row or self.selected_row()
+        if not row or not row.plan:
+            return
+        plan = row.plan
+        h = plan.health
+        dialog = tk.Toplevel(self.root, bg=BG)
+        dialog.title('工程体检  ·  ' + row.path.name)
+        dialog.transient(self.root)
+        dialog.geometry(f'1000x660+{max(0, self.root.winfo_rootx()+30)}+{max(0, self.root.winfo_rooty()+24)}')
+        dialog.minsize(890, 590)
+        dialog.bind('<Escape>', lambda e: dialog.destroy())
+        accent = (BLUE, '#a5600a', '#bd3434')[h.severity]
+        top = tk.Frame(dialog, bg=PAPER, padx=22, pady=14)
+        top.pack(fill='x')
+        self.label(top, h.summary, bg=PAPER, fg=accent, size=11, bold=True).pack(side='right')
+        self.label(top, self.fit_queue_text(row.path.name, 575), bg=PAPER, size=14, bold=True).pack(side='left')
+        tk.Frame(dialog, bg=EDGE, height=1).pack(fill='x')
+        body = tk.Frame(dialog, bg=BG, padx=20, pady=14)
+        body.pack(fill='both', expand=True)
+        box = tk.Frame(body, bg=PAPER, highlightthickness=1, highlightbackground=EDGE)
+        box.pack(fill='x')
+        metrics = [('磁盘大小', format_size(plan.before)), ('场景展开体积', precise(h.expanded)),
+                   ('镶嵌参数展开体积', precise(h.size)), ('镶嵌参数占比', f'{h.ratio:.2%}'),
+                   ('镶嵌记录', f'{h.count:,} 条'), ('参数组合', f'{len(h.groups):,} 种'),
+                   ('同参数重复记录', f'{h.repeated:,} 条'), (plan.mode_name+'可释放空间' if plan.deep_mode else '预览图可释放空间', format_size(max(0,plan.saved)))]
+        for i, (name, value) in enumerate(metrics):
+            box.columnconfigure(i%4, weight=1, uniform='stats')
+            cell = tk.Frame(box, bg=PAPER, padx=14, pady=8)
+            cell.grid(row=i//4, column=i%4, sticky='ew')
+            self.label(cell, name, bg=PAPER, fg=MUTED, size=9).pack(anchor='w')
+            self.label(cell, value, bg=PAPER, fg=accent if i in (2,3) else BLUE if i==7 else INK,
+                       size=12, bold=True).pack(anchor='w')
+        hint = (f'{plan.mode_name}瘦身（实验）   普通清理预览图 {plan.removed:,} 张   镶嵌记录筛除 {plan.trimmed:,} 条   '
+                f'保留 {h.count-plan.trimmed:,} 条。下表为原文件明细。'
+                if plan.deep_mode else f'工作室预览图共 {plan.previews:,} 张，其中 {plan.removed:,} 张符合清理条件。'
+                '  普通瘦身仅处理预览图。')
+        self.label(body, hint, size=10).pack(fill='x', pady=(10,3))
+        note = ('仅统计已识别的记录，另有 {:,} 个标记未纳入统计。'.format(h.unknown) if h.unknown else
+                '展开体积仅表示场景数据量。相同参数可能由不同零件使用，重复条数不能直接当作可删条数。')
+        self.label(body, note, size=9, fg=MUTED).pack(fill='x')
+        title = tk.Frame(body, bg=BG)
+        title.pack(fill='x', pady=(13,6))
+        self.label(title, '镶嵌参数明细', bold=True, size=11).pack(side='left')
+        page = tk.IntVar(value=0)
+        paging = tk.Frame(title, bg=BG)
+        paging.pack(side='right')
+        area = tk.Frame(body, bg=PAPER, highlightthickness=1, highlightbackground=EDGE)
+        area.pack(fill='both', expand=True)
+        area.columnconfigure(0, weight=1)
+        area.rowconfigure(0, weight=1)
+        columns = ('n','pct',*health.FIELDS)
+        table = ttk.Treeview(area, columns=columns, show='headings', height=4)
+        for key, name, width in zip(columns, ('出现次数','记录占比',*health.LABELS),
+                                    (122,94,77,87,109,98,95,110,110)):
+            table.heading(key, text=name, anchor='e')
+            table.column(key, width=width, minwidth=max(width, self.queue_heading_font.measure(name)+28), anchor='e')
+        table.tag_configure('odd',background='#f8fafc')
+        table.grid(row=0,column=0,sticky='nsew')
+        sy = ttk.Scrollbar(area,orient='vertical',command=table.yview)
+        sy.grid(row=0,column=1,sticky='ns')
+        sx = ttk.Scrollbar(area,orient='horizontal',command=table.xview)
+        sx.grid(row=1,column=0,sticky='ew')
+        table.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
+        def render_page(index):
+            page.set(index)
+            table.delete(*table.get_children())
+            for i, (params,n) in enumerate(h.groups[index*200:(index+1)*200]):
+                table.insert('', 'end', values=group_strings(params,n,h.count),tags=('odd',) if i%2 else ())
+            table.yview_moveto(0)
+            if len(h.groups)>200:
+                prev.state(['disabled'] if not index else ['!disabled'])
+                nxt.state(['disabled'] if (index+1)*200>=len(h.groups) else ['!disabled'])
+                counter.configure(text=f'{index+1} / {(len(h.groups)+199)//200}')
+        if len(h.groups)>200:
+            prev = ttk.Button(paging,text='上一页',command=lambda: render_page(page.get()-1))
+            prev.pack(side='left')
+            counter = self.label(paging,fg=MUTED)
+            counter.pack(side='left',padx=5)
+            nxt = ttk.Button(paging,text='下一页',command=lambda: render_page(page.get()+1))
+            nxt.pack(side='left')
+        if not h.groups:
+            self.label(area,'未检测到可识别的镶嵌参数',bg=PAPER,fg=MUTED).place(relx=.5,rely=.6,anchor='center')
+        render_page(0)
+        return dialog
+
+    def export_reports(self):
+        folder = filedialog.askdirectory(parent=self.root, title='选择体检报告保存位置')
+        if not folder:
+            return
+        path = Path(folder) / datetime.now().strftime('KeyShot 工程体检_%Y%m%d_%H%M%S_%f.txt')
+        try:
+            with path.open('x',encoding='utf-8-sig') as f:
+                write_report(f,self.rows.values())
+            self.log(f'体检报告已导出 · {path}')
+            self.status.set('体检报告已导出')
+            self.explore(path)
+        except OSError as error:
+            messagebox.showerror('导出失败',str(error),parent=self.root)
+
     def show_file(self, event):
         key = self.tree.identify_row(event.y)
         if key:
@@ -564,7 +744,10 @@ class App:
             if row.reason:
                 messagebox.showinfo('异常原因', f'{row.path.name}\n\n{row.reason}', parent=self.root)
             else:
-                self.explore(row.output or row.path)
+                if row.plan and not row.output:
+                    self.show_health(row)
+                else:
+                    self.explore(row.output or row.path)
 
     def explore(self, path):
         try:
@@ -585,7 +768,22 @@ class App:
             fallback = Path.home()
         self.explore(self.output.get() or ((row.output or row.path).parent if row else fallback))
 
-    def start(self, make):
+    def start_deep(self, extreme=False):
+        if self.busy or not self.rows:
+            return
+        mode = '极限' if extreme else '深度'
+        extra = ('极限模式进一步排除网格数值与编号的巧合匹配。不会降低模型面数。\n'
+                 if extreme else '')
+        if messagebox.askokcancel(mode+'瘦身（实验）',
+                f'处理队列中的 {len(self.rows)} 个工程？每个工程最多生成一份副本。\n\n'
+                '先执行普通瘦身，清理重复预览图，再筛选镶嵌记录。\n'
+                + extra + '\n无法保证识别所有引用。请保留原件，复开副本、对照试渲并检查重新镶嵌。\n'
+                '请预留场景展开所需的临时磁盘空间。无缩小效果时跳过。\n\n'
+                f'输出位置  {self.output.get() or "各自的源文件夹"}',
+                icon='warning',default='cancel',parent=self.root):
+            self.start(True, deep_mode=True, extreme=extreme)
+
+    def start(self, make, deep_mode=False, extreme=False):
         if not self.rows or self.busy:
             return
         self.busy = True
@@ -596,16 +794,16 @@ class App:
         self.progress.configure(mode='indeterminate')
         self.progress.start(12)
         self.status.set('正在处理…')
-        self.log('开始生成副本。' if make else '开始分析文件。')
+        self.log('开始极限瘦身，包含普通和深度清理。' if extreme else '开始深度瘦身，包含普通清理。' if deep_mode else '开始生成普通副本。' if make else '开始工程体检，仅检查源文件。')
         rows = [(key, row.path, row.plan) for key, row in self.rows.items()]
-        threading.Thread(target=self.work, args=(rows, self.output.get(), make), daemon=True).start()
+        threading.Thread(target=self.work, args=(rows, self.output.get(), make, deep_mode, extreme), daemon=True).start()
 
     def stop(self):
         self.cancel.set()
         self.cancel_button.state(['disabled'])
         self.status.set('正在结束当前操作…')
 
-    def work(self, rows, dest, make):
+    def work(self, rows, dest, make, deep_mode=False, extreme=False):
         def check():
             if self.cancel.is_set():
                 raise cleaner.Cancelled()
@@ -615,7 +813,7 @@ class App:
             for index, (key, path, plan) in enumerate(rows, 1):
                 try:
                     check()
-                    if plan is not None and cleaner.fingerprint(path.stat()) != plan.original:
+                    if plan is not None and (deep_mode != plan.deep_mode or extreme != plan.extreme or cleaner.fingerprint(path.stat()) != plan.original):
                         if plan.replacement:
                             plan.replacement.unlink(missing_ok=True)
                         plan = None
@@ -624,7 +822,12 @@ class App:
                         workdir = Path(tempfile.mkdtemp(dir=self.cache.name))
                         def stage(message):
                             post(('stage', key, f'{index}/{len(rows)} · {message}'))
-                        plan = cleaner.analyze(path, workdir, stage, check)
+                        try:
+                            plan = cleaner.analyze(path, workdir, stage, check, deep_mode=deep_mode, extreme=extreme)
+                        except OSError as error:
+                            if error.errno == 28:
+                                raise ValueError('临时磁盘空间不足，请释放空间后重新体检。') from error
+                            raise
                         post(('analyzed', key, plan))
                     result = None
                     if make and plan.saved > 0:
@@ -651,7 +854,12 @@ class App:
                 self.busy = False
                 self.progress.stop()
                 self.progress.configure(mode='determinate', value=0)
-                self.status.set('已取消' if self.cancel.is_set() else '处理结束')
+                warned = sum(bool(r.plan and r.plan.health.severity) for r in self.rows.values())
+                failed = sum(bool(r.reason) for r in self.rows.values())
+                self.status.set('已取消' if self.cancel.is_set() else f'处理结束  ·  {warned} 个需关注  ·  {failed} 个失败')
+                if not self.tree.selection() and self.rows:
+                    current = next((k for k,r in self.rows.items() if r.plan),next(iter(self.rows)))
+                    self.tree.selection_set(current)
                 for button in self.buttons:
                     button.state(['!disabled'])
                 self.cancel_button.state(['disabled'])
@@ -676,15 +884,28 @@ class App:
                 plan, result = payload
                 row.plan, row.size = plan, plan.before
                 row.reason = ''
+                h = plan.health
+                if plan.deep_mode:
+                    row.output = result
+                    row.status = plan.mode_name+'副本已生成' if result else '未生成'+plan.mode_name+'副本'
+                    if result:
+                        self.log(f'{row.path.name} · {plan.mode_name}实验副本 · 普通清理预览图 {plan.removed:,} 张 · 镶嵌筛除 {plan.trimmed:,} 条，保留 '
+                                 f'{h.count-plan.trimmed:,} 条 · {format_size(plan.before)} → {format_size(plan.after)} · {result}')
+                    else:
+                        self.log(f'{row.path.name} · 没有符合条件且可缩小体积的记录，已跳过。')
+                    self.refresh_row(key)
+                    continue
+                self.log(f'{row.path.name} · {h.summary} · 镶嵌 {h.count:,} 条，{len(h.groups):,} 种组合，'
+                         f'{precise(h.size)}，占场景 {h.ratio:.2%} · 可清理预览 {plan.removed:,} 张')
                 if result:
                     row.output = result
                     row.status = '副本已生成'
                     self.log(f'{row.path.name} · {format_size(plan.before)} → {format_size(plan.after)} · {result}')
                 elif plan.saved > 0:
-                    row.status = '已有副本' if row.output else '分析完成'
+                    row.status = '已有副本' if row.output else '可普通瘦身'
                     self.log(f'{row.path.name} · 找到 {plan.removed:,} 份重复预览，预计缩小 {plan.saved / plan.before:.1%}')
                 else:
-                    row.status = '无需瘦身'
+                    row.status = '无预览可清' if not plan.removed else '体积未减少'
                     detail = '重新打包后体积未减少。' if plan.removed else '没有可缩小体积的重复预览。'
                     self.log(f'{row.path.name} · {detail}')
             elif action == 'error':
@@ -699,6 +920,10 @@ class App:
         self.root.after(100, self.poll)
 
     def close(self):
+        panel=getattr(self,'model_window',None)
+        if panel and panel.winfo_exists():
+            panel.lift()
+            return
         if self.busy:
             if messagebox.askyesno('取消并关闭', '还有文件正在处理，是否取消并关闭窗口？', parent=self.root):
                 self.closing = True
@@ -719,6 +944,8 @@ def main():
         app.add(args.files)
     if args.self_test:
         root.update()
+        import lighten
+        lighten.load_engine()
         args.self_test.write_text(f'Drag-and-drop ready: {root.TkdndVersion}\nRows: {len(app.rows)}\n', encoding='utf-8')
         app.close()
     else:
@@ -727,5 +954,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-
-

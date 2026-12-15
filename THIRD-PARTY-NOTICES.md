@@ -8,6 +8,8 @@ Windows 下载包包含下列组件。项目的使用许可适用于项目自身
 | Tcl/Tk 8.6 | [Tcl](third-party-licenses/Tcl.txt)、[Tk](third-party-licenses/Tk.txt) |
 | TkinterDnD2 0.6.0 和 TkDND 2.10.0 | [TkinterDnD2](third-party-licenses/TkinterDnD2.txt)、[TkDND](third-party-licenses/TkDND.txt) |
 | python-zstandard 0.25.0 和 Zstandard 1.5.7 | [python-zstandard](third-party-licenses/python-zstandard.txt)、[Zstandard](third-party-licenses/Zstandard.txt) |
+| NumPy 2.5.5 和随附的 OpenBLAS 等组件 | [NumPy](third-party-licenses/NumPy/LICENSE.txt) 及同目录下各组件的许可 |
+| meshoptimizer 0.25 | [MIT](third-party-licenses/meshoptimizer.md) |
 | PyInstaller 6.22.0 启动程序与运行时钩子 | [PyInstaller 和启动程序例外](third-party-licenses/PyInstaller.txt)、[Apache 2.0](third-party-licenses/Apache-2.0.txt) |
 | OpenSSL 3.5.7 | [OpenSSL](third-party-licenses/OpenSSL.txt) |
 | zlib 1.3.2 | [zlib](third-party-licenses/zlib.txt) |

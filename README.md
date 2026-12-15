@@ -1,27 +1,33 @@
 # KeyShot 工程瘦身
 
-给 KeyShot 工程清理内容完全相同的重复工作室预览图，生成一个更小的工程副本。支持批量添加 BIP 和 KSP，处理在本机完成，源文件会保留。
+Windows x64 本地工具。检查 KeyShot 工程中的重复预览、曲面镶嵌参数及高面数零件，按需生成更小的工程副本，保留原件。
 
 ## 下载和使用
 
-1. 去 [GitHub Releases](https://github.com/panghuhuhu123/keyshot-project-slimmer/releases/latest)，下载 Windows x64 ZIP 并解压。
-2. 双击 `KeyShot 工程瘦身 1.10.exe`，把 `.bip`、`.ksp` 或包含工程的文件夹拖入窗口。
-3. 点「分析文件」查看预计可释放空间，再点「生成瘦身副本」。默认将副本保存到源文件旁，文件名带 `_瘦身`。
+1. 从 [GitHub Releases](https://github.com/panghuhuhu123/keyshot-project-slimmer/releases/latest) 下载名称以 `windows-x64.zip` 结尾的文件并解压。
+2. 双击 `KeyShot 工程瘦身 1.15.exe`，拖入 BIP、KSP 或工程文件夹。
+3. 点击「工程体检」检查整个队列，或选中一个工程点击「模型体检」查看零件排行。
 
-操作细节见 [使用说明](使用说明.md)。
+详细步骤和格式限制见[使用说明](使用说明.md)。
 
-## 适用范围
+## v1.15 功能
 
-已验证 KeyShot Studio 2025.1 的压缩和未压缩 BIP，以及包含一份此类 BIP 的 KSP 工程包。工具保留正在使用的预览、模型网格、NURBS 曲面、细分参数及 KSP 内的贴图等资源。重要工程可以用 KeyShot 分别打开原文件和副本核对。
+- 普通瘦身清理重复工作室预览。深度与极限瘦身均包含普通清理，并尝试筛除冗余镶嵌记录。
+- 模型体检可搜索场景路径，按面数和估算体积排序，识别百万面网格、重复几何及共享实例，支持导出 CSV。
+- 「选中轻量化」可以为符合条件的 BIP 独立三角网格设置 75%、50% 或 30% 的目标保留比例。仅在主动选择后减面。
+
+主要使用 KeyShot Studio 2025.1 样本验证。**深度、极限及轻量化为实验功能。减面有损，可能影响外观和后续编辑。** 请保留原件，复开副本并对照试渲。
 
 ## 从源码运行
 
-在 Windows x64 上用 Python 3.12 运行以下命令。
+在 Windows x64 上使用 Python 3.12 执行以下命令。
 
 ```powershell
 python -m pip install -r src/requirements.txt
 python src/app.py
 ```
+
+如需构建单文件程序，在仓库根目录运行 `python -m PyInstaller "src/KeyShot 工程瘦身 1.15.spec"`。仓库包含 Windows x64 减面组件，详见[组件构建说明](src/native/README.md)。
 
 ## 使用许可
 
