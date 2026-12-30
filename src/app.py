@@ -14,7 +14,7 @@ from tkinterdnd2 import DND_FILES, TkinterDnD
 import bip_cleaner as cleaner
 import health
 
-VERSION = '1.15'
+VERSION = '1.17'
 ASSETS = Path(__file__).resolve().parent / 'assets'
 BG = '#f5f7fa'
 PAPER = '#ffffff'
@@ -181,7 +181,7 @@ class App:
         titles = tk.Frame(header, bg=PAPER)
         titles.pack(side='left')
         self.label(titles, 'KeyShot 工程瘦身', bg=PAPER, size=18, bold=True).pack(anchor='w')
-        self.label(titles, '深度和极限均包含普通清理  ·  选中工程，在「模型体检」中按零件减面', bg=PAPER, fg=MUTED, size=9).pack(anchor='w')
+        self.label(titles, '贴图体检内可排查队列缺图  ·  深度和极限均包含普通清理', bg=PAPER, fg=MUTED, size=9).pack(anchor='w')
         self.label(header, f'适用 KeyShot Studio 2025.1 样本格式  ·  v{VERSION}',
                    bg=PAPER, fg=MUTED, size=9).pack(side='right')
         tk.Frame(self.root, bg=EDGE, height=1).pack(fill='x')
@@ -225,10 +225,19 @@ class App:
         self.model_button=self.button(toolbar,'模型体检',lambda:model_panel.show(self),style='Analyze.TButton')
         self.model_button.configure(width=0,padding=(10,6))
         self.model_button.pack(side='right',padx=(0,6))
+        import texture_panel
+        self.texture_button=self.button(toolbar,'贴图体检',lambda:texture_panel.show(self),style='Analyze.TButton')
+        self.texture_button.configure(width=0,padding=(10,6))
+        self.texture_button.pack(side='right',padx=(0,6))
         def fit_toolbar(event):
             # Preserve the 1.10 spacing at normal widths, shrink only the
             # excess padding when the user narrows the window.
             width = 0 if event.width < 1100 else -10
+            for item in toolbar.winfo_children():
+                if isinstance(item,ttk.Button):
+                    padding = (4 if event.width < 1040 else 10,6)
+                    if tuple(map(str,item.cget('padding'))) != tuple(map(str,padding)):
+                        item.configure(padding=padding)
             for button in (clear, remove, self.report_button, self.health_button):
                 if str(button.cget('width')) != str(width):
                     button.configure(width=width)
@@ -453,6 +462,7 @@ class App:
         remove.state(['!disabled'] if self.tree.selection() and not self.busy else ['disabled'])
 
         row = self.selected_row()
+        self.texture_button.state(['!disabled'] if row and not self.busy else ['disabled'])
         self.model_button.state(['!disabled'] if row and not self.busy else ['disabled'])
         self.health_button.state(['!disabled'] if row and row.plan and not self.busy else ['disabled'])
         self.report_button.state(['!disabled'] if not self.busy and any(r.plan for r in self.rows.values()) else ['disabled'])
@@ -920,6 +930,10 @@ class App:
         self.root.after(100, self.poll)
 
     def close(self):
+        textures=getattr(self,'texture_window',None)
+        if textures and textures.winfo_exists():
+            textures.lift()
+            return
         panel=getattr(self,'model_window',None)
         if panel and panel.winfo_exists():
             panel.lift()
@@ -944,8 +958,14 @@ def main():
         app.add(args.files)
     if args.self_test:
         root.update()
+        import texture_panel, texture_bip, texture_search
         import lighten
         lighten.load_engine()
+        if args.files and app.selected_row() and app.selected_row().path.suffix.lower()=='.bip':
+            test=texture_bip.inspect(app.selected_row().path)
+            assert test.original
+            import queue_audit
+            if test.material_scan:queue_audit.review(test)
         args.self_test.write_text(f'Drag-and-drop ready: {root.TkdndVersion}\nRows: {len(app.rows)}\n', encoding='utf-8')
         app.close()
     else:
